@@ -649,7 +649,7 @@ torch==2.14.0
 torchvision==0.29.0
 torchaudio==2.11.0
 
-transformers==4.57.6
+transformers==5.20.2
 safetensors==0.8.0
 
 numpy==2.5.3
