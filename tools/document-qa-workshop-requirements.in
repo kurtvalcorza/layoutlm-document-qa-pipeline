@@ -1,12 +1,13 @@
 # Isolated environment of DIMER_Document_QA_LayoutLM_vs_Pix2Struct_Workshop.ipynb (2026-10-03).
 # Exact pins carried over from the notebook's former in-kernel install (cell 7984f79d, PINS):
+# transformers 4.57.6 -> 5.20.2 and huggingface-hub 0.36.2 -> 1.32.0 on 2026-12-08 (fleet transformers 5.20.2 target).
 torch==2.14.0
 torchvision==0.29.0
 torchaudio==2.11.0
-transformers==4.57.6
+transformers==5.20.2
 safetensors==0.8.0
 # numpy: the former cell kept a NumPy 2.x the hosted kernel had already loaded and otherwise installed this pin.
 numpy==2.5.3
 pillow==13.0.0
-huggingface-hub==0.36.2
+huggingface-hub==1.32.0
 pyarrow==25.0.1
