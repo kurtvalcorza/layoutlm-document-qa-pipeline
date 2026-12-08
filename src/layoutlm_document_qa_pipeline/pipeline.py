@@ -484,7 +484,10 @@ class LayoutLMDocumentQAPipeline:
         tokenizer = AutoTokenizer.from_pretrained(location, **common)
         if not tokenizer.is_fast:
             raise RuntimeError("a fast tokenizer is required for word_ids/sequence_ids; snapshot has none")
-        model = LayoutLMForQuestionAnswering.from_pretrained(location, dtype=torch.float32, **common)
+        # transformers 5.x defaults LayoutLM to sdpa; eager reproduces the 4.57.6 training numerics.
+        model = LayoutLMForQuestionAnswering.from_pretrained(
+            location, dtype=torch.float32, attn_implementation="eager", **common
+        )
         model = model.eval().to(resolved_device)
         for param in model.parameters():
             param.requires_grad_(False)

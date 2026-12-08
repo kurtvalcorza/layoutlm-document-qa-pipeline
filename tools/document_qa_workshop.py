@@ -607,8 +607,9 @@ def load_layoutlm():
     layout_tokenizer=AutoTokenizer.from_pretrained(str(LAYOUTLM_DIR),local_files_only=True,trust_remote_code=False)
     if not layout_tokenizer.is_fast: raise RuntimeError("LayoutLM requires a fast tokenizer")
     t0=time.perf_counter()
+    # transformers 5.x defaults LayoutLM to sdpa; eager reproduces the 4.57.6 training numerics.
     layout_model=LayoutLMForQuestionAnswering.from_pretrained(
-        str(LAYOUTLM_DIR),local_files_only=True,trust_remote_code=False,dtype=torch.float32
+        str(LAYOUTLM_DIR),local_files_only=True,trust_remote_code=False,dtype=torch.float32,attn_implementation="eager"
     ).to(DEVICE).eval()
     load_seconds=time.perf_counter()-t0
     for p in layout_model.parameters(): p.requires_grad_(False)
@@ -794,8 +795,9 @@ def load_pix2struct():
     if not getattr(pix_processor.image_processor,"is_vqa",False): raise RuntimeError("Pix2Struct processor is not VQA mode")
     FONT_BYTES=header_font_bytes()
     t0=time.perf_counter()
+    # transformers 5.x defaults Pix2Struct to sdpa; eager reproduces the 4.57.6 training numerics.
     pix_model=Pix2StructForConditionalGeneration.from_pretrained(
-        str(PIX2STRUCT_DIR),local_files_only=True,trust_remote_code=False,dtype=torch.float32
+        str(PIX2STRUCT_DIR),local_files_only=True,trust_remote_code=False,dtype=torch.float32,attn_implementation="eager"
     ).to(DEVICE).eval()
     load_seconds=time.perf_counter()-t0
     for p in pix_model.parameters(): p.requires_grad_(False)
