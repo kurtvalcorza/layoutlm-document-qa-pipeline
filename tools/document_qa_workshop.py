@@ -765,7 +765,12 @@ def pix_answer(image,question,max_new_tokens=None):
     if globals().get("pix_model") is None or globals().get("pix_processor") is None:
         raise RuntimeError("Pix2Struct is not loaded: each stage loads it in its own process and frees it on exit. "
                            "Choose Run all again, or use BYOD, which reloads it.")
-    inputs=pix_processor.image_processor(image.convert("RGB"),header_text=q,return_tensors="pt",font_bytes=FONT_BYTES).to(DEVICE)
+    # transformers 5.x refuses font_bytes as a call kwarg (and would fetch an unpinned Arial font without it):
+    # render the question header with the processor's own render_header, then encode with is_vqa=False.
+    pixels=torch.from_numpy(np.asarray(image.convert("RGB"),dtype=np.uint8).transpose(2,0,1).copy())
+    with_header=pix_processor.image_processor.render_header(pixels,q,font_bytes=FONT_BYTES)
+    rendered=Image.fromarray(np.asarray(with_header,dtype=np.uint8).transpose(1,2,0))
+    inputs=pix_processor.image_processor(rendered,is_vqa=False,return_tensors="pt").to(DEVICE)
     with torch.inference_mode():
         generated=pix_model.generate(**inputs,max_new_tokens=max_new_tokens,do_sample=False)
     answer=pix_processor.tokenizer.batch_decode(generated,skip_special_tokens=True)[0].strip()
