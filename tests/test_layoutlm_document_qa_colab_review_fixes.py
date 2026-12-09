@@ -349,7 +349,7 @@ def test_lock_pins_every_direct_dependency_with_hashes():
     build = _load_build()
     lock = (ROOT / "tutorials" / "requirements-colab.lock.txt").read_text(encoding="utf-8")
     build.check_lock(build._pins(ROOT), lock)
-    assert len(build.lock_packages(lock)) == 48
+    assert len(build.lock_packages(lock)) == 61
 
 
 @pytest.mark.parametrize("real_google", [False, True])

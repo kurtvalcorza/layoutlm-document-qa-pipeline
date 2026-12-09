@@ -106,7 +106,10 @@ class LayoutLMExtractor:
         device = device or ("cuda:0" if torch.cuda.is_available() else "cpu")
         common = {"local_files_only": True, "trust_remote_code": False}
         tokenizer = AutoTokenizer.from_pretrained(str(snapshot), **common)
-        model = LayoutLMForQuestionAnswering.from_pretrained(str(snapshot), dtype=torch.float32, **common)
+        # transformers 5.x defaults LayoutLM to sdpa; eager reproduces the 4.57.6 training numerics.
+        model = LayoutLMForQuestionAnswering.from_pretrained(
+            str(snapshot), dtype=torch.float32, attn_implementation="eager", **common
+        )
         model = model.eval().to(device)
         for p in model.parameters():
             p.requires_grad_(False)

@@ -1,0 +1,962 @@
+[colab] Parsing notebook '<local-run-dir>/DIMER_Document_QA_LayoutLM_vs_Pix2Struct_Workshop_cf64e15_colab-cli-t4.ipynb'...
+[colab] Executing cell 1/33 - 5f810ac8...
+{'max_new_tokens': 32, 'paraphrase_experiment': True, 'unanswerable_probe': True, 'modality_robustness': True, 'use_byod': False}
+[colab] Executing cell 2/33 - Carried stage file and hash lock (infrastructure)...
+Carried stage file and hash lock verified: ['document_qa_workshop.py', 'requirements.lock.txt']
+[colab] Executing cell 3/33 - Build the isolated runtime (pinned uv, CPython 3.12.12, hash-locked wheels)...
+GPU: Tesla T4
+Creating the isolated Python 3.12.12 environment...
+Installing the hashed dependency lock (several minutes; CUDA wheels are large)...
+{'python': '3.12.12', 'torch': '2.14.0+cu130', 'torchvision': '0.29.0+cu130', 'transformers': '5.20.2', 'huggingface_hub': '1.32.0', 'pyarrow': '25.0.1', 'numpy': '2.5.3', 'numpy_source': 'hash-locked isolated environment', 'pillow': '13.0.0', 'device': 'cuda:0', 'cuda_available': True, 'environment': 'uv isolated environment (requirements.lock.txt), Python 3.12.12', 'gpu_name': 'Tesla T4', 'gpu_total_memory_bytes': 15637086208}
+[colab] Executing cell 4/33 - Stage and verify the pinned model snapshots...
+                                                                                
+ def stage_and_verify_model(root,manifest):                                     
+     from huggingface_hub import hf_hub_download                                
+     root.mkdir(parents=True,exist_ok=True)                                     
+     (root/MANIFEST_NAME).write_text(json.dumps(manifest,indent=2),encoding="ut 
+ f-8")                                                                          
+     for entry in manifest["files"]:                                            
+         path=root/entry["path"]                                                
+         if not path.is_file():                                                 
+             hf_hub_download(                                                   
+                 repo_id=manifest["modelId"],filename=entry["path"],revision=ma 
+ nifest["revision"],                                                            
+                 local_dir=str(root),                                           
+             )                                                                  
+     for entry in manifest["files"]:                                            
+         path=root/entry["path"]                                                
+         if path.stat().st_size != entry["bytes"]:                              
+             raise RuntimeError(f"{manifest['modelId']} {entry['path']} size    
+ mismatch")                                                                     
+         if sha256_file(path) != entry["sha256"]:                               
+             raise RuntimeError(f"{manifest['modelId']} {entry['path']} SHA-256 
+ mismatch")                                                                     
+     return                                                                     
+ {"model_id":manifest["modelId"],"revision":manifest["revision"],"files":len(ma 
+ nifest["files"]),"total_bytes":manifest["totalBytes"]}                         
+                                                                                
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+LayoutLM: {'model_id': 'impira/layoutlm-document-qa', 'revision': 'beed3c4d02d86017ebca5bd0fdf210046b907aa6', 'files': 8, 'total_bytes': 513814827}
+Pix2Struct: {'model_id': 'google/pix2struct-docvqa-base', 'revision': '63f6b3de436e39f75c7a486881a9c2c14a7f4e89', 'files': 8, 'total_bytes': 1133308924}
+[colab] Executing cell 5/33 - Fetch and verify the two pinned CORD-v2 shards...
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+test 234202795 51c65f1788faff392abe2a0b55b023eb23e9be551c509138eaa3a832514224e7
+validation 242080800 0d0f6dac11fdcc549de2746aa9f53136a3bc22a2a1aff2b0b847f7622ad60c15
+[colab] Executing cell 6/33 - Reconstruct pages, annotated words and boxes...
+                                                                                
+ def quad_to_box(quad,width,height):                                            
+     xs=[float(quad[k]) for k in ("x1","x2","x3","x4")]                         
+     ys=[float(quad[k]) for k in ("y1","y2","y3","y4")]                         
+     x0,y0=max(0.0,min(xs)),max(0.0,min(ys))                                    
+     x1,y1=min(float(width),max(xs)),min(float(height),max(ys))                 
+     return None if x1<=x0 or y1<=y0 else [x0,y0,x1,y1]                         
+                                                                                
+ def                                                                            
+ page_from_ground_truth(ground_truth,page_id,image,source_split,source_row):    
+     data=json.loads(ground_truth) if isinstance(ground_truth,str) else         
+ ground_truth                                                                   
+     size=data["meta"]["image_size"]                                            
+     width,height=int(size["width"]),int(size["height"])                        
+     if image.size != (width,height):                                           
+         raise RuntimeError(f"{page_id}: image {image.size} != annotation       
+ {(width,height)}")                                                             
+     words,boxes,lines=[],[],[]                                                 
+     for line in data.get("valid_line",[]):                                     
+         start=len(words); values=[]                                            
+         for word in line.get("words",[]):                                      
+             text=" ".join(str(word.get("text","")).split())                    
+             box=quad_to_box(word["quad"],width,height) if text else None       
+             if box is None: continue                                           
+             if not int(word.get("is_key",0)): values.append(len(words))        
+             words.append(text); boxes.append(box)                              
+         if len(words)>start:                                                   
+             contiguous=bool(values) and                                        
+ values==list(range(values[0],values[-1]+1))                                    
+             lines.append({                                                     
+                 "category":str(line.get("category","")),"group_id":int(line.ge 
+ t("group_id",-1)),                                                             
+                 "start":start,"end":len(words)-1,                              
+                 "value_start":values[0] if contiguous else None,               
+                 "value_end":values[-1] if contiguous else None,                
+             })                                                                 
+     pixel_digest=pixel_sha256(image)                                           
+     ocr_digest=hashlib.sha256(json.dumps([words,boxes],separators=(",",":"),en 
+ sure_ascii=False).encode()).hexdigest()                                        
+     return {                                                                   
+         "id":page_id,"image":image,"words":words,"boxes":boxes,"image_size":[w 
+ idth,height],"lines":lines,                                                    
+         "source_split":source_split,"source_row":source_row,"pixel_sha256":pix 
+ el_digest,"ocr_sha256":ocr_digest,                                             
+     }                                                                          
+                                                                                
+{'test': 100, 'validation': 100}
+[colab] Executing cell 7/33 - Reproduce the 119 / 30 / 50 page split...
+                                                                                
+ def questions_for_page(page):                                                  
+     by_category=defaultdict(list)                                              
+     for line in page["lines"]: by_category[line["category"]].append(line)      
+     out=[]                                                                     
+     for category,question in QUESTION_TEMPLATES.items():                       
+         candidates=by_category.get(category,[])                                
+         if not candidates: continue                                            
+         if category==FIRST_ITEM_CATEGORY:                                      
+             topmost=min(candidates,key=lambda                                  
+ line:(page["boxes"][line["start"]][1],line["start"]))                          
+             same_group=[line for line in candidates if                         
+ line["group_id"]==topmost["group_id"]]                                         
+             if len(same_group)!=1: continue                                    
+             line=topmost                                                       
+         elif len(candidates)==1:                                               
+             line=candidates[0]                                                 
+         else:                                                                  
+             continue                                                           
+         if line["value_start"] is None: continue                               
+         start,end=int(line["value_start"]),int(line["value_end"])              
+         answer=" ".join(page["words"][start:end+1])                            
+         out.append({                                                           
+             "page_id":page["id"],"field":category,"question":question,"words": 
+ page["words"],"boxes":page["boxes"],                                           
+             "image_size":page["image_size"],"answer_start":start,"answer_end": 
+ end,"answers":[answer],                                                        
+         })                                                                     
+     return out                                                                 
+                                                                                
+{'supported_unique_pages': 199, 'page_splits': {'train': 119, 'validation': 30, 'test': 50}, 'qa_splits': {'train': 595, 'validation': 152, 'test': 229}, 'test_qa_digest': 'b2c58a975862d8d1dee0c57ab7945c2f8edb1d3fc0bccf95d27d126fb9cf2db5'}
+[colab] Executing cell 8/33 - Look at one receipt...
+Page validation-037 (row 37 of CORD's validation shard; in this notebook's test split): 20 annotated words with one box each
+Question: What is the total amount?
+First 25 annotated words (LayoutLM's OCR input): ['Ice', 'Lemon', 'Tea', '13,636', '-', 'Gyro', 'Platter', 'Regular', '50,000', 'Subtotal', '63,636', 'PB1-TAX', 'Tax', '6,364', 'For', 'Here', 'Total', '70,000', 'Cash', '70,000']
+<IPython.core.display.Image object>
+
+[Image saved to: /tmp/tmpx6eultjv.png]
+[colab] Executing cell 9/33 - Common answer metrics...
+                                                                                
+ def normalize_answer(text): return " ".join(PUNCT_RE.sub("                     
+ ",str(text).lower()).split())                                                  
+                                                                                
+ def levenshtein(a,b):                                                          
+     prev=list(range(len(b)+1))                                                 
+     for i,ca in enumerate(a,1):                                                
+         cur=[i]                                                                
+         for j,cb in enumerate(b,1):                                            
+ cur.append(min(cur[-1]+1,prev[j]+1,prev[j-1]+(ca!=cb)))                        
+         prev=cur                                                               
+     return prev[-1]                                                            
+                                                                                
+ def anls(prediction,golds,threshold=ANLS_THRESHOLD):                           
+     pred=normalize_answer(prediction); best=0.0                                
+     for gold in golds:                                                         
+         ref=normalize_answer(gold); longest=max(len(pred),len(ref))            
+         sim=1.0 if longest==0 else 1.0-levenshtein(pred,ref)/longest           
+         best=max(best,sim)                                                     
+     return best if best>=threshold else 0.0                                    
+                                                                                
+ def exact_match(prediction,golds):                                             
+     pred=normalize_answer(prediction)                                          
+     return any(pred==normalize_answer(g) for g in golds)                       
+                                                                                
+ def answer_in_ocr(prediction,words,max_span_words=20):                         
+     target=normalize_answer(prediction)                                        
+     if not target: return False                                                
+     cleaned=[normalize_answer(w) for w in words]                               
+     for start in range(len(cleaned)):                                          
+         parts=[]                                                               
+         for end in range(start,min(len(cleaned),start+max_span_words)):        
+             if cleaned[end]: parts.append(cleaned[end])                        
+             joined=" ".join(parts)                                             
+             if joined==target: return True                                     
+             if len(joined)>len(target)+32: break                               
+     return False                                                               
+                                                                                
+ def corpus_metrics(rows):                                                      
+     if not rows: raise ValueError("No prediction rows")                        
+     return {                                                                   
+         "n":len(rows),"anls":float(np.mean([r["anls"] for r in rows])),        
+         "exact_match":float(np.mean([r["exact_match"] for r in rows])),        
+         "empty_rate":float(np.mean([r["empty"] for r in rows])),               
+         "answer_in_ocr_rate":float(np.mean([r["answer_in_ocr"] for r in        
+ rows])),                                                                       
+     }                                                                          
+                                                                                
+[colab] Executing cell 10/33 - OCR baselines...
+                                                                                
+ def last_number_answer(words):                                                 
+     for word in reversed(words):                                               
+         if DIGIT_RE.search(word): return word                                  
+     return ""                                                                  
+                                                                                
+ def keyword_lookup_answer(question,words,min_overlap=3):                       
+     content=[w for w in normalize_answer(question).split() if w not in         
+ QUESTION_STOP_WORDS]                                                           
+     page=[normalize_answer(w) for w in words]                                  
+     best_index,best_overlap=None,min_overlap-1                                 
+     for idx,word in enumerate(page):                                           
+         overlap=max((prefix_overlap(word,q) for q in content),default=0)       
+         if overlap>=best_overlap and overlap>=min_overlap:                     
+             best_index,best_overlap=idx,overlap                                
+     if best_index is not None:                                                 
+         for word in words[best_index+1:]:                                      
+             if DIGIT_RE.search(word): return word                              
+     return last_number_answer(words)                                           
+                                                                                
+Last-number: {'n': 229, 'anls': 0.4055312954876274, 'exact_match': 0.25327510917030566, 'empty_rate': 0.0, 'answer_in_ocr_rate': 1.0}
+Keyword lookup: {'n': 229, 'anls': 0.6352672073196091, 'exact_match': 0.5938864628820961, 'empty_rate': 0.0, 'answer_in_ocr_rate': 1.0}
+[colab] Executing cell 11/33 - Load LayoutLM and run the refusal checks...
+                                                                                
+ def layout_answer(question,words,boxes,image_size):                            
+     width,height=image_size                                                    
+     if not words or len(words)!=len(boxes): raise ValueError("LayoutLM         
+ requires one box per OCR word")                                                
+     q=" ".join(str(question).split())                                          
+     if not q or len(q)>256: raise ValueError("Question must contain 1..256     
+ characters")                                                                   
+     for box in boxes:                                                          
+         x0,y0,x1,y1=[float(v) for v in box]                                    
+         if not (0<=x0<=x1<=width and 0<=y0<=y1<=height): raise ValueError("OCR 
+ box outside page")                                                             
+     if globals().get("layout_model") is None or                                
+ globals().get("layout_tokenizer") is None:                                     
+         raise RuntimeError("LayoutLM is not loaded: each stage loads it in its 
+ own process and frees it on exit. "                                            
+                            "Use the 'Try it yourself' activity cell, which     
+ reloads it, or choose Run all again.")                                         
+     grid_boxes=[normalize_box(b,width,height) for b in boxes]                  
+     enc=layout_encode(q,words); n_windows=int(enc["input_ids"].shape[0])       
+     best={"start":None,"end":None,"score":0.0,"n_windows":n_windows}           
+     model_device=next(layout_model.parameters()).device                        
+     for window in range(n_windows):                                            
+         sequence_ids=enc.sequence_ids(window); word_ids=enc.word_ids(window)   
+         inputs={                                                               
+             "input_ids":enc["input_ids"][window].unsqueeze(0).to(model_device) 
+ ,                                                                              
+             "attention_mask":enc["attention_mask"][window].unsqueeze(0).to(mod 
+ el_device),                                                                    
+             "token_type_ids":enc["token_type_ids"][window].unsqueeze(0).to(mod 
+ el_device),                                                                    
+             "bbox":torch.tensor(layout_window_boxes(enc,window,grid_boxes),dty 
+ pe=torch.long).unsqueeze(0).to(model_device),                                  
+         }                                                                      
+         with torch.inference_mode(): outputs=layout_model(**inputs)            
+         allowed=torch.tensor([sid==1 for sid in                                
+ sequence_ids],device=model_device)                                             
+         start=outputs.start_logits[0].float().masked_fill(~allowed,float("-inf 
+ ")).softmax(-1)                                                                
+         end=outputs.end_logits[0].float().masked_fill(~allowed,float("-inf")). 
+ softmax(-1)                                                                    
+         candidates=start[:,None]*end[None,:]                                   
+         candidates=torch.triu(candidates)-torch.triu(candidates,diagonal=MAX_A 
+ NSWER_TOKENS)                                                                  
+         flat=int(candidates.argmax());                                         
+ s_idx,e_idx=divmod(flat,candidates.shape[1]);                                  
+ score=float(candidates[s_idx,e_idx])                                           
+         if score>best["score"] and word_ids[s_idx] is not None and             
+ word_ids[e_idx] is not None:                                                   
+             best={"start":int(word_ids[s_idx]),"end":int(word_ids[e_idx]),"sco 
+ re":score,"n_windows":n_windows}                                               
+     if best["start"] is None:                                                  
+         answer=""; union_box=None                                              
+     else:                                                                      
+         answer=" ".join(words[best["start"]:best["end"]+1]);                   
+ selected=boxes[best["start"]:best["end"]+1]                                    
+         union_box=[min(b[0] for b in selected),min(b[1] for b in               
+ selected),max(b[2] for b in selected),max(b[3] for b in selected)]             
+     return {**best,"answer":answer,"answer_union_box":union_box}               
+                                                                                
+Loading weights:   0%|          | 0/205 [00:00<?, ?it/s]
+Loading weights: 100%|██████████| 205/205 [00:00<00:00, 8158.73it/s]
+Refused as expected — LayoutLM: mismatched word/box counts -> LayoutLM requires one box per OCR word
+Refused as expected — LayoutLM: box outside the page -> OCR box outside page
+Refused as expected — LayoutLM: empty question -> Question must contain 1..256 characters
+{'parameters': 127792898, 'load_seconds': 0.5823519049999959, 'device': 'cuda:0'}
+[colab] Executing cell 12/33 - Held-out LayoutLM evaluation...
+Loading weights:   0%|          | 0/205 [00:00<?, ?it/s]
+Loading weights: 100%|██████████| 205/205 [00:00<00:00, 5992.66it/s]
+LayoutLM: 50/229
+LayoutLM: 100/229
+LayoutLM: 150/229
+LayoutLM: 200/229
+{'n': 229, 'anls': 0.8427949914913696, 'exact_match': 0.7816593886462883, 'empty_rate': 0.0, 'answer_in_ocr_rate': 0.9956331877729258}
+[colab] Executing cell 13/33 - LayoutLM without spatial layout...
+                                                                                
+ def subset_coverage(records):                                                  
+     """Size and coverage of a predetermined experiment subset, printed beside  
+ its means."""                                                                  
+     return {"records":len(records),"pages":len({r["page_id"] for r in          
+ records}),"fields":len({r["field"] for r in records})}                         
+                                                                                
+ def layout_no_layout(test_records,layout_rows):                                
+     """The former section 13 cell: the same OCR text with every box set to     
+ zero."""                                                                       
+     records=experiment_records(test_records)                                   
+     layout_no_layout_rows=[]                                                   
+     if RUN_MODALITY_ROBUSTNESS:                                                
+         for r in records:                                                      
+             zero_boxes=[[0.0,0.0,0.0,0.0] for _ in r["boxes"]]                 
+             result=layout_answer(r["question"],r["words"],zero_boxes,r["image_ 
+ size"])                                                                        
+             canonical=next(x for x in layout_rows if x["record_id"]==r["id"])  
+             layout_no_layout_rows.append({                                     
+                 "model":"LayoutLM","record_id":r["id"],"field":r["field"],"exp 
+ eriment":"no_layout",                                                          
+                 "canonical_answer":canonical["answer"],"variant_answer":result 
+ ["answer"],                                                                    
+                 "canonical_anls":canonical["anls"],"variant_anls":anls(result[ 
+ "answer"],r["answers"]),                                                       
+                 "canonical_exact":canonical["exact_match"],"variant_exact":exa 
+ ct_match(result["answer"],r["answers"]),                                       
+             })                                                                 
+         for row in layout_no_layout_rows:                                      
+ row["delta_anls"]=row["variant_anls"]-row["canonical_anls"]                    
+         print({"subset":subset_coverage(records),                              
+                "canonical_mean_anls":float(np.mean([r["canonical_anls"] for r  
+ in layout_no_layout_rows])),                                                   
+                "no_layout_mean_anls":float(np.mean([r["variant_anls"] for r in 
+ layout_no_layout_rows]))})                                                     
+         print_field_deltas(layout_no_layout_rows,"no layout")                  
+     else:                                                                      
+         print("Layout robustness experiment disabled.")                        
+     return layout_no_layout_rows                                               
+                                                                                
+Loading weights:   0%|          | 0/205 [00:00<?, ?it/s]
+Loading weights: 100%|██████████| 205/205 [00:00<00:00, 8109.64it/s]
+{'subset': {'records': 20, 'pages': 5, 'fields': 7}, 'canonical_mean_anls': 0.9129870129870131, 'no_layout_mean_anls': 0.6758658008658008}
+Field                          N  canonical  no layout   change
+total.total_price              5      1.000      1.000   +0.000
+sub_total.subtotal_price       3      1.000      0.222   -0.778
+sub_total.tax_price            1      1.000      1.000   +0.000
+total.cashprice                4      0.929      0.708   -0.220
+total.changeprice              2      1.000      0.357   -0.643
+total.menuqty_cnt              1      0.000      0.000   +0.000
+menu.nm                        4      0.886      0.826   -0.061
+[colab] Executing cell 14/33 - LayoutLM paraphrase and unanswerable probes...
+Loading weights:   0%|          | 0/205 [00:00<?, ?it/s]
+Loading weights: 100%|██████████| 205/205 [00:00<00:00, 19381.74it/s]
+Paraphrase rows: 20
+Unanswerable rows: 5
+[colab] Executing cell 15/33 - c01e6b81...
+LayoutLM ran in its own stage processes; nothing is loaded in this kernel, so there is nothing to release.
+[colab] Executing cell 16/33 - Load Pix2Struct and run the refusal checks...
+                                                                                
+ def pix_answer(image,question,max_new_tokens=None):                            
+     if max_new_tokens is None: max_new_tokens=MAX_NEW_TOKENS  # read at call   
+ time, so a changed setting is never stale                                      
+     q=" ".join(str(question).split())                                          
+     if not q or len(q)>256: raise ValueError("Question must contain 1..256     
+ characters")                                                                   
+     if min(image.size)<16 or max(image.size)>4096: raise                       
+ ValueError("Pix2Struct image side outside 16..4096")                           
+     if isinstance(max_new_tokens,bool) or not isinstance(max_new_tokens,int)   
+ or not 1<=max_new_tokens<=128:                                                 
+         raise ValueError("max_new_tokens must be an int in 1..128")            
+     if globals().get("pix_model") is None or globals().get("pix_processor") is 
+ None:                                                                          
+         raise RuntimeError("Pix2Struct is not loaded: each stage loads it in   
+ its own process and frees it on exit. "                                        
+                            "Choose Run all again, or use BYOD, which reloads   
+ it.")                                                                          
+     # transformers 5.x refuses font_bytes as a call kwarg (and would fetch an  
+ unpinned Arial font without it):                                               
+     # render the question header with the processor's own render_header, then  
+ encode with is_vqa=False.                                                      
+     pixels=torch.from_numpy(np.asarray(image.convert("RGB"),dtype=np.uint8).tr 
+ anspose(2,0,1).copy())                                                         
+     with_header=pix_processor.image_processor.render_header(pixels,q,font_byte 
+ s=FONT_BYTES)                                                                  
+     rendered=Image.fromarray(np.asarray(with_header,dtype=np.uint8).transpose( 
+ 1,2,0))                                                                        
+     inputs=pix_processor.image_processor(rendered,is_vqa=False,return_tensors= 
+ "pt").to(DEVICE)                                                               
+     with torch.inference_mode():                                               
+         generated=pix_model.generate(**inputs,max_new_tokens=max_new_tokens,do 
+ _sample=False)                                                                 
+     answer=pix_processor.tokenizer.batch_decode(generated,skip_special_tokens= 
+ True)[0].strip()                                                               
+     new_tokens=int(generated[0].shape[0])-1                                    
+     return                                                                     
+ {"answer":answer,"new_tokens":new_tokens,"truncated":new_tokens>=max_new_token 
+ s}                                                                             
+                                                                                
+ def header_font_bytes():                                                       
+     """Pillow's bundled Aileron font, supplied so the processor never          
+ downloads an unpinned Arial font."""                                           
+     font_obj=ImageFont.load_default(size=36);                                  
+ font_bytes=getattr(font_obj,"font_bytes",None)                                 
+     if not font_bytes: raise RuntimeError("Pillow bundled TrueType font        
+ unavailable")                                                                  
+     return bytes(font_bytes)                                                   
+                                                                                
+Loading weights:   0%|          | 0/285 [00:00<?, ?it/s]
+Loading weights: 100%|██████████| 285/285 [00:00<00:00, 5323.03it/s]
+Refused as expected — Pix2Struct: empty question -> Question must contain 1..256 characters
+Refused as expected — Pix2Struct: image side above 4096 -> Pix2Struct image side outside 16..4096
+Refused as expected — Pix2Struct: generation budget outside 1..128 -> max_new_tokens must be an int in 1..128
+{'parameters': 282285696, 'load_seconds': 0.9553471720000744, 'font_sha256': '69853909b940023570964e29cffe30da95aea8de3627736b5cd15ab30143169f'}
+[colab] Executing cell 17/33 - Held-out Pix2Struct evaluation...
+Loading weights:   0%|          | 0/285 [00:00<?, ?it/s]
+Loading weights: 100%|██████████| 285/285 [00:00<00:00, 5222.33it/s]
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+Pix2Struct: 25/229
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+Pix2Struct: 50/229
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+Pix2Struct: 75/229
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+Pix2Struct: 100/229
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+Pix2Struct: 125/229
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+Pix2Struct: 150/229
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+Pix2Struct: 175/229
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+Pix2Struct: 200/229
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+Pix2Struct: 225/229
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+{'n': 229, 'anls': 0.8012455142770012, 'exact_match': 0.6593886462882096, 'empty_rate': 0.0, 'answer_in_ocr_rate': 0.8122270742358079}
+[colab] Executing cell 18/33 - Pix2Struct on lower-resolution pages...
+Loading weights:   0%|          | 0/285 [00:00<?, ?it/s]
+Loading weights: 100%|██████████| 285/285 [00:00<00:00, 4710.79it/s]
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+{'subset': {'records': 20, 'pages': 5, 'fields': 7}, 'canonical_mean_anls': 0.8706712962962962, 'degraded_mean_anls': 0.7639743589743591}
+Field                          N  canonical   degraded   change
+total.total_price              5      1.000      0.800   -0.200
+sub_total.subtotal_price       3      1.000      1.000   +0.000
+sub_total.tax_price            1      0.800      0.800   +0.000
+total.cashprice                4      1.000      0.750   -0.250
+total.changeprice              2      0.500      0.417   -0.083
+total.menuqty_cnt              1      0.000      1.000   +1.000
+menu.nm                        4      0.903      0.662   -0.242
+[colab] Executing cell 19/33 - Pix2Struct paraphrase and unanswerable probes...
+Loading weights:   0%|          | 0/285 [00:00<?, ?it/s]
+Loading weights: 100%|██████████| 285/285 [00:00<00:00, 5141.56it/s]
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+[transformers] Both `max_new_tokens` (=32) and `max_length`(=20) seem to have been set. `max_new_tokens` will take precedence. Please refer to the documentation for more information. (https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+Paraphrase rows: 20
+Unanswerable rows: 5
+[colab] Executing cell 20/33 - Main comparison...
+System                       ANLS    Exact    Empty   In OCR
+--------------------------------------------------------------
+Last-number baseline        0.406    0.253    0.000    1.000
+Keyword lookup              0.635    0.594    0.000    1.000
+LayoutLM                    0.843    0.782    0.000    0.996
+Pix2Struct                  0.801    0.659    0.000    0.812
+[colab] Executing cell 21/33 - Per-field behavior...
+                                                                                
+ def field_metrics(rows):                                                       
+     by_field=defaultdict(list)                                                 
+     for row in rows: by_field[row["field"]].append(row)                        
+     result=[]                                                                  
+     for field in QUESTION_TEMPLATES:                                           
+         group=by_field.get(field,[])                                           
+         if not group: continue                                                 
+         result.append({                                                        
+             "field":field,"support":len(group),"mean_anls":float(np.mean([r["a 
+ nls"] for r in group])),                                                       
+             "exact_match":float(np.mean([r["exact_match"] for r in             
+ group])),"empty_rate":float(np.mean([r["empty"] for r in group])),             
+             "answer_in_ocr_rate":float(np.mean([r["answer_in_ocr"] for r in    
+ group])),                                                                      
+         })                                                                     
+     return result                                                              
+                                                                                
+Field                             N   L-ANLS   P-ANLS    L-EM    P-EM
+total.total_price                46    0.911    0.897   0.848   0.761
+sub_total.subtotal_price         27    0.977    0.988   0.926   0.963
+sub_total.tax_price              17    0.919    0.553   0.882   0.412
+sub_total.service_price           2    1.000    1.000   1.000   1.000
+sub_total.discount_price          4    1.000    0.700   1.000   0.500
+total.cashprice                  35    0.848    0.928   0.771   0.800
+total.changeprice                29    0.868    0.751   0.828   0.621
+total.creditcardprice             7    0.957    0.857   0.857   0.857
+total.menuqty_cnt                12    0.167    0.458   0.083   0.417
+menu.nm                          50    0.791    0.712   0.720   0.440
+[colab] Executing cell 22/33 - Agreement categories...
+{'both_exact': 129, 'layoutlm_only': 50, 'pix2struct_only': 22, 'neither_exact': 28}
+[colab] Executing cell 23/33 - Answers without a contiguous annotation-span match...
+Pix2Struct answers not found as a contiguous OCR span: 43 of 229 (first 15 shown)
+Record     Field                      Gold                 Pix2Struct            ANLS
+test-0002  sub_total.tax_price        6,364                6,384                 0.80
+test-0017  menu.nm                    CHEESE JOHN          2003-CHEESE JOHN      0.69
+test-0025  total.changeprice          9.000                8,000                 0.80
+test-0027  total.total_price          Rp.118.000           Rp.119.000            0.90
+test-0030  menu.nm                    5001-Corn Flakes Coo 5001-Corn Fiskes Coo  0.88
+test-0035  total.total_price          35.000               5.000                 0.83
+test-0036  sub_total.subtotal_price   35.000               5.00                  0.67
+test-0038  total.changeprice          65.000               468                   0.00
+test-0039  total.menuqty_cnt          6                    46                    0.50
+test-0044  sub_total.discount_price   -2,045               2,043                 0.80
+test-0046  menu.nm                    Choco Cheese         Chocolate Choco Chee  0.55
+test-0050  total.changeprice          30,000               50,000                0.83
+test-0053  total.total_price          276,000              274,000               0.86
+test-0057  total.creditcardprice      3,112,800            37                    0.00
+test-0059  menu.nm                    LUNCH BOX 3P SET W/R HIPLNATED LUNCH BOX   0.00
+[colab] Executing cell 24/33 - Paraphrase sensitivity...
+{'subset': {'records': 20, 'pages': 5, 'fields': 7}}
+{'model': 'LayoutLM', 'n': 20, 'canonical_anls': 0.9129870129870131, 'paraphrased_anls': 0.8629870129870131, 'answer_stability': 0.95}
+{'model': 'Pix2Struct', 'n': 20, 'canonical_anls': 0.8706712962962962, 'paraphrased_anls': 0.8706712962962962, 'answer_stability': 1.0}
+[colab] Executing cell 25/33 - Unanswerable-question behavior...
+{'model': 'LayoutLM', 'page_id': 'test-001', 'question': 'What is the loyalty membership number?', 'answer': '27500', 'empty': False, 'answer_in_ocr': True, 'span_score': 0.5649108290672302, 'new_tokens': None, 'truncated': None}
+{'model': 'LayoutLM', 'page_id': 'test-006', 'question': 'What is the loyalty membership number?', 'answer': '4,000', 'empty': False, 'answer_in_ocr': True, 'span_score': 0.651533842086792, 'new_tokens': None, 'truncated': None}
+{'model': 'LayoutLM', 'page_id': 'test-007', 'question': 'What is the loyalty membership number?', 'answer': '15 100,000', 'empty': False, 'answer_in_ocr': True, 'span_score': 0.3869591951370239, 'new_tokens': None, 'truncated': None}
+{'model': 'LayoutLM', 'page_id': 'test-008', 'question': 'What is the loyalty membership number?', 'answer': '0', 'empty': False, 'answer_in_ocr': True, 'span_score': 0.9954836964607239, 'new_tokens': None, 'truncated': None}
+{'model': 'LayoutLM', 'page_id': 'test-011', 'question': 'What is the loyalty membership number?', 'answer': '230,000', 'empty': False, 'answer_in_ocr': True, 'span_score': 0.8913517594337463, 'new_tokens': None, 'truncated': None}
+{'model': 'Pix2Struct', 'page_id': 'test-001', 'question': 'What is the loyalty membership number?', 'answer': '91000', 'empty': False, 'answer_in_ocr': True, 'span_score': None, 'new_tokens': 7, 'truncated': False}
+{'model': 'Pix2Struct', 'page_id': 'test-006', 'question': 'What is the loyalty membership number?', 'answer': '5000', 'empty': False, 'answer_in_ocr': False, 'span_score': None, 'new_tokens': 6, 'truncated': False}
+{'model': 'Pix2Struct', 'page_id': 'test-007', 'question': 'What is the loyalty membership number?', 'answer': '111,000', 'empty': False, 'answer_in_ocr': True, 'span_score': None, 'new_tokens': 9, 'truncated': False}
+{'model': 'Pix2Struct', 'page_id': 'test-008', 'question': 'What is the loyalty membership number?', 'answer': '50,000', 'empty': False, 'answer_in_ocr': True, 'span_score': None, 'new_tokens': 8, 'truncated': False}
+{'model': 'Pix2Struct', 'page_id': 'test-011', 'question': 'What is the loyalty membership number?', 'answer': '230,000', 'empty': False, 'answer_in_ocr': True, 'span_score': None, 'new_tokens': 9, 'truncated': False}
+[colab] Executing cell 26/33 - Windowing and generation summary...
+{'layoutlm_one_window': 229, 'layoutlm_multi_window': 0, 'layoutlm_mean_windows': 1.0, 'layoutlm_max_windows': 1}
+{'pix2struct_mean_new_tokens': 7.5152838427947595, 'pix2struct_max_new_tokens_observed': 16, 'pix2struct_budget_reached_rate': 0.0}
+[colab] Executing cell 27/33 - Resource and latency comparison...
+{'model': 'LayoutLM', 'model_id': 'impira/layoutlm-document-qa', 'revision': 'beed3c4d02d86017ebca5bd0fdf210046b907aa6', 'parameter_count': 127792898, 'weight_bytes': 511200628, 'load_seconds': 0.5823519049999959, 'mean_latency_s': 0.033730396048039395, 'median_latency_s': 0.03312967800002298, 'p95_latency_s': 0.03546044259996961, 'total_eval_seconds': 7.724260695001021, 'peak_gpu_memory_bytes': 556147712}
+{'model': 'Pix2Struct', 'model_id': 'google/pix2struct-docvqa-base', 'revision': '63f6b3de436e39f75c7a486881a9c2c14a7f4e89', 'parameter_count': 282285696, 'weight_bytes': 1129177976, 'load_seconds': 0.9553471720000744, 'mean_latency_s': 0.6092495393275099, 'median_latency_s': 0.5529892440001731, 'p95_latency_s': 1.1472611293999762, 'total_eval_seconds': 139.51814450599977, 'peak_gpu_memory_bytes': 1805737984}
+[colab] Executing cell 28/33 - Qualitative page panels...
+both_exact: test-0000 (outputs/document_qa_comparison/examples/both_exact_test-0000.png)
+<IPython.core.display.Image object>
+
+[Image saved to: /tmp/tmpzjozf214.png]
+layoutlm_only: test-0002 (outputs/document_qa_comparison/examples/layoutlm_only_test-0002.png)
+<IPython.core.display.Image object>
+
+[Image saved to: /tmp/tmp3l3eppdp.png]
+pix2struct_only: test-0007 (outputs/document_qa_comparison/examples/pix2struct_only_test-0007.png)
+<IPython.core.display.Image object>
+
+[Image saved to: /tmp/tmp1c2_d81v.png]
+neither_exact: test-0016 (outputs/document_qa_comparison/examples/neither_exact_test-0016.png)
+<IPython.core.display.Image object>
+
+[Image saved to: /tmp/tmpx2ibz1mc.png]
+pix2struct_not_in_ocr: test-0002 (outputs/document_qa_comparison/examples/pix2struct_not_in_ocr_test-0002.png)
+<IPython.core.display.Image object>
+
+[Image saved to: /tmp/tmp9y71bm9i.png]
+layoutlm_confident_wrong: test-0088 (outputs/document_qa_comparison/examples/layoutlm_confident_wrong_test-0088.png)
+<IPython.core.display.Image object>
+
+[Image saved to: /tmp/tmpkrjx5q2q.png]
+[colab] Executing cell 29/33 - c4d8a2fa...
+Pix2Struct ran in its own stage processes; nothing is loaded in this kernel, so there is nothing to release.
+[colab] Executing cell 30/33 - Machine-readable exports...
+                                                                                
+ def export_all(out_dir):                                                       
+     data=load_state("dataset.json"); test_records=data["test_records"];        
+ test_pages=data["test_pages"]                                                  
+     res=load_results(); runtime=load_state("environment.json")                 
+     lc=load_state("layoutlm_check.json");                                      
+ pc=load_state("pix2struct_check.json")                                         
+     layout_rows,pix_rows=res["layout_rows"],res["pix_rows"]                    
+     system_metrics={name:corpus_metrics(rows) for name,rows in                 
+ system_table(res)}                                                             
+     layout_field_metrics=field_metrics(layout_rows);                           
+ pix_field_metrics=field_metrics(pix_rows)                                      
+     agreement_rows,agreement_counts=agreement(test_records,layout_rows,pix_row 
+ s)                                                                             
+     paraphrase_all=res["layout_paraphrase_rows"]+res["pix_paraphrase_rows"]    
+     unanswerable_rows=res["layout_unanswerable_rows"]+res["pix_unanswerable_ro 
+ ws"]                                                                           
+     robustness_rows=res["layout_no_layout_rows"]+res["pix_degraded_rows"]      
+     resources=resource_rows(res)                                               
+     out_dir.mkdir(parents=True,exist_ok=True)                                  
+                                                                                
+     prediction_rows=res["last_number_rows"]+res["keyword_rows"]+layout_rows+pi 
+ x_rows                                                                         
+     write_csv(out_dir/"predictions.csv",prediction_rows,PREDICTION_COLUMNS)    
+     field_rows=[]                                                              
+     for model_name,rows in                                                     
+ [("LayoutLM",layout_field_metrics),("Pix2Struct",pix_field_metrics)]:          
+         for row in rows: field_rows.append({"model":model_name,**row})         
+     write_csv(out_dir/"field_metrics.csv",field_rows,["model","field","support 
+ ","mean_anls","exact_match","empty_rate","answer_in_ocr_rate"])                
+     write_csv(out_dir/"agreement.csv",agreement_rows,[                         
+         "record_id","page_id","field","question","gold_answer","layoutlm_answe 
+ r","layoutlm_anls","layoutlm_exact",                                           
+         "pix2struct_answer","pix2struct_anls","pix2struct_exact","agreement_ca 
+ tegory"                                                                        
+     ])                                                                         
+     write_csv(out_dir/"paraphrase_experiment.csv",paraphrase_all,[             
+         "model","record_id","field","canonical_question","paraphrased_question 
+ ","canonical_answer","paraphrased_answer",                                     
+         "canonical_anls","paraphrased_anls","answer_stable"                    
+     ])                                                                         
+     write_csv(out_dir/"unanswerable_probe.csv",unanswerable_rows,["model","pag 
+ e_id","question","answer","empty","answer_in_ocr","span_score","new_tokens","t 
+ runcated"])                                                                    
+     write_csv(out_dir/"modality_robustness.csv",robustness_rows,[              
+         "model","record_id","field","experiment","canonical_answer","variant_a 
+ nswer","canonical_anls","variant_anls","delta_anls","canonical_exact","variant 
+ _exact"                                                                        
+     ])                                                                         
+     write_csv(out_dir/"resource_metrics.csv",resources,[                       
+         "model","model_id","revision","parameter_count","weight_bytes","load_s 
+ econds","mean_latency_s","median_latency_s","p95_latency_s",                   
+         "total_eval_seconds","peak_gpu_memory_bytes"                           
+     ])                                                                         
+                                                                                
+     input_manifest={                                                           
+         "dataset":{"repo":CORD_REPO,"revision":CORD_REVISION,"test_pages":len( 
+ test_pages),"test_qa_records":len(test_records),"test_qa_digest":data["test_qa 
+ _digest"]},                                                                    
+         "observed":{                                                           
+             "image_width_range":[min(p["image_size"][0] for p in               
+ test_pages),max(p["image_size"][0] for p in test_pages)],                      
+             "image_height_range":[min(p["image_size"][1] for p in              
+ test_pages),max(p["image_size"][1] for p in test_pages)],                      
+             "ocr_word_count_range":[min(len(r["words"]) for r in               
+ test_records),max(len(r["words"]) for r in test_records)],                     
+             "question_chars_range":[min(len(r["question"]) for r in            
+ test_records),max(len(r["question"]) for r in test_records)],                  
+         },                                                                     
+         "verdict":"accepted",                                                  
+         "rejection_probes":lc["rejection_probes"]+pc["rejection_probes"],      
+     }                                                                          
+     (out_dir/"input_manifest.json").write_text(json.dumps(input_manifest,inden 
+ t=2),encoding="utf-8")                                                         
+     metrics_export={                                                           
+         "systems":system_metrics,"layoutlm_per_field":layout_field_metrics,"pi 
+ x2struct_per_field":pix_field_metrics,                                         
+         "agreement_counts":agreement_counts,"paraphrase":{"layoutlm":res["layo 
+ ut_paraphrase_rows"],"pix2struct":res["pix_paraphrase_rows"]},                 
+         "unanswerable":unanswerable_rows,"modality_robustness":robustness_rows 
+ ,                                                                              
+         "layoutlm_window_summary":window_summary(layout_rows),                 
+         "pix2struct_generation_summary":generation_summary(pix_rows),          
+     }                                                                          
+     (out_dir/"metrics.json").write_text(json.dumps(metrics_export,indent=2),en 
+ coding="utf-8")                                                                
+     provenance={                                                               
+         "created_utc":datetime.now(timezone.utc).isoformat(),"notebook_spec":" 
+ 2.1","profile":"TASK-INFERENCE","pedagogical_mode":"WORKSHOP","comparison_scop 
+ e":"MULTI-MODEL",                                                              
+         "dataset":{"repo":CORD_REPO,"revision":CORD_REVISION,"license":CORD_LI 
+ CENSE,"shards":CORD_FILES,"split_seed":SAMPLE_SEED,"page_split":SAMPLE_PAGE_SP 
+ LIT,                                                                           
+                    "qa_counts":data["qa_splits"],"test_qa_digest":data["test_q 
+ a_digest"],"test_pages":[                                                      
+                        {"page_id":p["id"],"source_split":p["source_split"],"so 
+ urce_row":p["source_row"],"image_sha256":p["pixel_sha256"],"ocr_sha256":p["ocr 
+ _sha256"]}                                                                     
+                        for p in test_pages]},                                  
+         "layoutlm":{"model_id":LAYOUTLM_ID,"revision":LAYOUTLM_REVISION,"weigh 
+ t_sha256":next(x["sha256"] for x in LAYOUTLM_MANIFEST["files"] if              
+ x["path"]=="model.safetensors"),                                               
+                     "parameter_count":lc["parameter_count"],"input_boundary":" 
+ question + OCR words + pixel boxes; page pixels not read"},                    
+         "pix2struct":{"model_id":PIX_ID,"revision":PIX_REVISION,"weight_sha256 
+ ":next(x["sha256"] for x in PIX2STRUCT_MANIFEST["files"] if                    
+ x["path"]=="model.safetensors"),                                               
+                       "parameter_count":pc["parameter_count"],"header_font_sha 
+ 256":pc["font_sha256"],"max_new_tokens":MAX_NEW_TOKENS,                        
+                       "input_boundary":"page pixels + question rendered as     
+ header; no external OCR input"},                                               
+         "question_templates":QUESTION_TEMPLATES,"anls_threshold":ANLS_THRESHOL 
+ D,"runtime":runtime,"resource_metrics":resources,                              
+     }                                                                          
+     (out_dir/"provenance.json").write_text(json.dumps(provenance,indent=2),enc 
+ oding="utf-8")                                                                 
+     print("Exports:")                                                          
+     for p in sorted(out_dir.iterdir()): print(" ",p)                           
+                                                                                
+Exports:
+  outputs/document_qa_comparison/agreement.csv
+  outputs/document_qa_comparison/examples
+  outputs/document_qa_comparison/field_metrics.csv
+  outputs/document_qa_comparison/input_manifest.json
+  outputs/document_qa_comparison/metrics.json
+  outputs/document_qa_comparison/modality_robustness.csv
+  outputs/document_qa_comparison/paraphrase_experiment.csv
+  outputs/document_qa_comparison/predictions.csv
+  outputs/document_qa_comparison/provenance.json
+  outputs/document_qa_comparison/resource_metrics.csv
+  outputs/document_qa_comparison/unanswerable_probe.csv
+[colab] Executing cell 31/33 - Optional BYOD (off by default; see section 30)...
+BYOD disabled on the canonical Run all path.
+[colab] Executing cell 32/33 - Terminal summary...
+DIMER Document Question Answering notebook: summary of this run
+--------------------------------------------------------------
+Test pages: 50
+QA records: 229
+Fields represented: 10
+System                       ANLS    Exact    Empty
+----------------------------------------------------
+Last-number baseline        0.406    0.253    0.000
+Keyword lookup              0.635    0.594    0.000
+LayoutLM                    0.843    0.782    0.000
+Pix2Struct                  0.801    0.659    0.000
+LayoutLM
+  OCR required: yes
+  answer localization: yes
+  mean latency: 0.0337 s
+Pix2Struct
+  OCR required: no
+  answer localization: no
+  mean latency: 0.6092 s
+  budget-reached rate: 0.0000
+Outputs: outputs/document_qa_comparison/
+[colab] Executing cell 33/33 - dqa-activity...
+Activity not run. Set RUN_LAYOUT_ACTIVITY = True in this cell and run only this cell (it reloads LayoutLM itself).
+[colab] Saving notebook with outputs to '<local-run-dir>/DIMER_Document_QA_LayoutLM_vs_Pix2Struct_Workshop_cf64e15_colab-cli-t4_output.ipynb'...

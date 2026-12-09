@@ -607,8 +607,9 @@ def load_layoutlm():
     layout_tokenizer=AutoTokenizer.from_pretrained(str(LAYOUTLM_DIR),local_files_only=True,trust_remote_code=False)
     if not layout_tokenizer.is_fast: raise RuntimeError("LayoutLM requires a fast tokenizer")
     t0=time.perf_counter()
+    # transformers 5.x defaults LayoutLM to sdpa; eager reproduces the 4.57.6 training numerics.
     layout_model=LayoutLMForQuestionAnswering.from_pretrained(
-        str(LAYOUTLM_DIR),local_files_only=True,trust_remote_code=False,dtype=torch.float32
+        str(LAYOUTLM_DIR),local_files_only=True,trust_remote_code=False,dtype=torch.float32,attn_implementation="eager"
     ).to(DEVICE).eval()
     load_seconds=time.perf_counter()-t0
     for p in layout_model.parameters(): p.requires_grad_(False)
@@ -765,7 +766,12 @@ def pix_answer(image,question,max_new_tokens=None):
     if globals().get("pix_model") is None or globals().get("pix_processor") is None:
         raise RuntimeError("Pix2Struct is not loaded: each stage loads it in its own process and frees it on exit. "
                            "Choose Run all again, or use BYOD, which reloads it.")
-    inputs=pix_processor.image_processor(image.convert("RGB"),header_text=q,return_tensors="pt",font_bytes=FONT_BYTES).to(DEVICE)
+    # transformers 5.x refuses font_bytes as a call kwarg (and would fetch an unpinned Arial font without it):
+    # render the question header with the processor's own render_header, then encode with is_vqa=False.
+    pixels=torch.from_numpy(np.asarray(image.convert("RGB"),dtype=np.uint8).transpose(2,0,1).copy())
+    with_header=pix_processor.image_processor.render_header(pixels,q,font_bytes=FONT_BYTES)
+    rendered=Image.fromarray(np.asarray(with_header,dtype=np.uint8).transpose(1,2,0))
+    inputs=pix_processor.image_processor(rendered,is_vqa=False,return_tensors="pt").to(DEVICE)
     with torch.inference_mode():
         generated=pix_model.generate(**inputs,max_new_tokens=max_new_tokens,do_sample=False)
     answer=pix_processor.tokenizer.batch_decode(generated,skip_special_tokens=True)[0].strip()
@@ -789,8 +795,9 @@ def load_pix2struct():
     if not getattr(pix_processor.image_processor,"is_vqa",False): raise RuntimeError("Pix2Struct processor is not VQA mode")
     FONT_BYTES=header_font_bytes()
     t0=time.perf_counter()
+    # transformers 5.x defaults Pix2Struct to sdpa; eager reproduces the 4.57.6 training numerics.
     pix_model=Pix2StructForConditionalGeneration.from_pretrained(
-        str(PIX2STRUCT_DIR),local_files_only=True,trust_remote_code=False,dtype=torch.float32
+        str(PIX2STRUCT_DIR),local_files_only=True,trust_remote_code=False,dtype=torch.float32,attn_implementation="eager"
     ).to(DEVICE).eval()
     load_seconds=time.perf_counter()-t0
     for p in pix_model.parameters(): p.requires_grad_(False)

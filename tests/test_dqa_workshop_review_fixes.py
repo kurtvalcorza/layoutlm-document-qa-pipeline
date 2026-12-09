@@ -152,7 +152,12 @@ def test_pix_answer_reads_the_generation_budget_at_call_time(dqa):
 
     class Proc:
         class image_processor:  # noqa: N801
+            def render_header(self, pixels, text, font_bytes=None):
+                seen["header"] = (text, font_bytes)
+                return pixels
+
             def __call__(self, *a, **k):
+                assert "font_bytes" not in k and "header_text" not in k and k.get("is_vqa") is False
                 return types.SimpleNamespace(to=lambda device: {"flattened_patches": torch.zeros(1, 2, 3)})
 
         image_processor = image_processor()
@@ -168,6 +173,7 @@ def test_pix_answer_reads_the_generation_budget_at_call_time(dqa):
     dqa.MAX_NEW_TOKENS = 8
     dqa.pix_answer(Image.new("RGB", (64, 64)), "What is the total?")
     assert seen["budget"] == 8
+    assert seen["header"] == ("What is the total?", b"")
 
 
 # --------------------------------------------------------------------------------------- DQA-m2
