@@ -653,8 +653,8 @@ transformers==5.20.2
 safetensors==0.8.0
 
 numpy==2.5.3
-pillow==11.3.0
-huggingface-hub==0.36.2
+pillow==13.0.0
+huggingface-hub==1.32.0
 
 pyarrow==25.0.1
 ```
