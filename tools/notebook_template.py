@@ -38,10 +38,11 @@ TEMPLATE = {
     "isolated_runtime": True,
     # The fleet's uv isolated-environment mechanism (ast-audio-classification-pipeline / bioclip2-biodiversity-pipeline;
     # generator /2.1 as in florence2-vision-language-pipeline 9c4e95a): managed CPython, a size- and SHA-256-verified uv
-    # wheel, and a hash lock of the pyproject pins. The pins are identical to florence2-vision-language-pipeline's, and
-    # tutorials/requirements-colab.lock.txt is that repository's lock byte for byte (Colab T4 PASS at 9c4e95a); its 48
-    # versions and hashes are also exactly those of this repository's own workshop lock
-    # (tools/document-qa-workshop-requirements.lock, Colab CLI T4 PASS at cf98b6e).
+    # wheel, and a hash lock of the pyproject pins. tutorials/requirements-colab.lock.txt began as
+    # florence2-vision-language-pipeline's lock byte for byte (48 packages, Colab T4 PASS at 9c4e95a); since the
+    # transformers 5.20.2 move it is this repository's own 61-package lock. It shares the transformers, tokenizers and
+    # huggingface-hub pins with the workshop lock (tools/document-qa-workshop-requirements.lock) but is not identical
+    # to it (certifi, filelock and setuptools differ).
     "managed_python": "3.12.12",
     "uv": {
         "version": "0.12.15",
